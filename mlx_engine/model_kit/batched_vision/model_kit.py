@@ -1,4 +1,5 @@
 import copy
+import dataclasses
 import gc
 import logging
 import sys
@@ -154,6 +155,7 @@ class BatchedVisionModelKit:
         self._trust_remote_code = trust_remote_code
         self._seed = seed
         self._auto_fit_context = auto_fit_context
+        self._configured_max_kv_size = max_kv_size
 
         fix_qwen2_5_vl_image_processor(model_path)
         fix_qwen2_vl_preprocessor(model_path)
@@ -259,15 +261,34 @@ class BatchedVisionModelKit:
                 model=self.model,
                 prefill_step_size=self.prefill_step_size,
             )
-            self._effective_context_length = (
-                None
-                if self._context_fit_result is None
-                else self._context_fit_result.context_length
-            )
-            if self._effective_context_length is not None:
-                self._prompt_cache_store.ensure_max_kv_size(
-                    self._effective_context_length
-                )
+            if self._context_fit_result is None:
+                self._effective_context_length = None
+            else:
+                fitted_context = self._context_fit_result.context_length
+                configured = self._configured_max_kv_size
+                if configured is not None:
+                    if configured > fitted_context:
+                        raise ValueError(
+                            f"Configured context length ({configured:,}) exceeds the "
+                            f"memory-safe fitted limit ({fitted_context:,}). "
+                            "Reduce the configured context length or use a "
+                            "smaller model."
+                        )
+                    effective = configured
+                else:
+                    effective = fitted_context
+                self._effective_context_length = effective
+                # Keep _context_fit_result.context_length in sync with the
+                # effective limit so the prefill planner enforces the same
+                # bound that the runtime uses.  When configured < fitted the
+                # original result stores the fitted value; replace it so that
+                # make_request_prefill_plan rejects prompts above the
+                # configured (not the fitted) ceiling.
+                if effective != fitted_context:
+                    self._context_fit_result = dataclasses.replace(
+                        self._context_fit_result, context_length=effective
+                    )
+                self._prompt_cache_store.ensure_max_kv_size(effective)
 
     @property
     def effective_context_length(self) -> int | None:

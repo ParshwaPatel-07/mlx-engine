@@ -344,6 +344,8 @@ def _fit_batched_vlm_context(
             ",".join(f"{step}:{limit:,}" for step, limit in result.step_context_limits),
         )
         return result
+    except MemoryError:
+        raise
     except Exception:
         logger.exception("Model context auto-fit failed; leaving context unchanged")
         return None
@@ -445,6 +447,13 @@ def calculate_dynamic_context_fit(
     # The smallest candidate defines the maximum memory-safe context. Request
     # plans still use every larger candidate up to its exact safe boundary.
     context_length = step_context_limits[-1][1]
+    if context_length == 0:
+        raise MemoryError(
+            f"Model does not fit within the available safe memory budget "
+            f"({safe_ceiling_bytes / GIB:.2f} GiB safe ceiling, "
+            f"{baseline_bytes / GIB:.2f} GiB baseline); "
+            "context auto-fit calculated 0 tokens"
+        )
     if context_length < MIN_FITTED_CONTEXT_TOKENS:
         logger.warning(
             "Model context auto-fit calculated %s tokens; using the %s token minimum",
@@ -481,6 +490,13 @@ def calculate_context_fit(
         safe_ceiling_bytes=safe_ceiling_bytes,
         baseline_bytes=baseline_bytes,
     )
+    if context_length == 0:
+        raise MemoryError(
+            f"Model does not fit within the available safe memory budget "
+            f"({safe_ceiling_bytes / GIB:.2f} GiB safe ceiling, "
+            f"{baseline_bytes / GIB:.2f} GiB baseline); "
+            "context auto-fit calculated 0 tokens"
+        )
     if context_length < MIN_FITTED_CONTEXT_TOKENS:
         logger.warning(
             "Model context auto-fit calculated %s tokens; using the %s token minimum",

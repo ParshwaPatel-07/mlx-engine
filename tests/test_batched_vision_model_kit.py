@@ -289,6 +289,7 @@ def test_load_model_stores_context_fit_before_startup(monkeypatch, tmp_path):
     kit._uses_gemma4_bidirectional_visual_attention = False
     kit.prefill_step_size = 2_048
     kit._auto_fit_context = True
+    kit._configured_max_kv_size = None  # no explicit context configured
     kit._prompt_cache_store = SimpleNamespace(
         ensure_max_kv_size=lambda max_kv_size: calls.update(
             disk_cache_max_kv_size=max_kv_size

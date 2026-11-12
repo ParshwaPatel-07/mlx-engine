@@ -319,13 +319,15 @@ def test_runtime_reserve_is_three_gib_on_all_working_sets():
 
 
 def test_fit_uses_minimum_when_fixed_memory_reaches_ceiling():
-    result = calculate_context_fit(
-        _profile(fixed_ssm_bytes=GIB),
-        working_set_bytes=10 * GIB,
-        baseline_bytes=6 * GIB,
-    )
-
-    assert result.context_length == 4_096
+    # When fixed SSM + baseline already fills the safe ceiling, zero tokens
+    # are available.  The old code silently returned 4 096; the fix raises
+    # MemoryError so the caller can propagate a meaningful load failure.
+    with pytest.raises(MemoryError, match="does not fit"):
+        calculate_context_fit(
+            _profile(fixed_ssm_bytes=GIB),
+            working_set_bytes=10 * GIB,
+            baseline_bytes=6 * GIB,
+        )
 
 
 # These profiles use measurements from the target models on a 27 GiB working set.
@@ -458,7 +460,12 @@ def test_fit_scales_across_memory_tiers(working_set_gib, expected_context):
     assert result.context_length == expected_context
 
 
-def test_dynamic_fit_keeps_reserve_when_large_model_exceeds_safe_ceiling():
+def test_dynamic_fit_raises_when_large_model_exceeds_safe_ceiling():
+    """When the loaded model's baseline already exceeds the safe ceiling, the
+    fitted token count is 0 for every step size.  The old code silently raised
+    this to the 4 096-token minimum; the fix propagates a MemoryError so the
+    caller can surface a clear load failure instead.
+    """
     profile = _profile(
         family="qwen3_5",
         max_context_length=262_144,
@@ -468,21 +475,14 @@ def test_dynamic_fit_keeps_reserve_when_large_model_exceeds_safe_ceiling():
         fixed_ssm_bytes=153_944_064,
     )
 
-    result = context_fit.calculate_dynamic_context_fit(
-        profile,
-        # Actual M5 recommended working set and loaded-model baseline.
-        working_set_bytes=19_069_665_280,
-        baseline_bytes=16_055_717_354,
-        maximum_prefill_step_size=2_048,
-    )
-    plan = result.make_request_prefill_plan(prompt_context_length=4_096)
-
-    assert result.runtime_reserve_bytes == 3 * GIB
-    assert result.step_context_limits == ((2_048, 0), (1_024, 0), (512, 0))
-    assert result.context_length == 4_096
-    assert [
-        (segment.step_size, segment.end_context_length) for segment in plan.segments
-    ] == [(512, 4_096)]
+    with pytest.raises(MemoryError, match="does not fit"):
+        context_fit.calculate_dynamic_context_fit(
+            profile,
+            # Actual M5 recommended working set and loaded-model baseline.
+            working_set_bytes=19_069_665_280,
+            baseline_bytes=16_055_717_354,
+            maximum_prefill_step_size=2_048,
+        )
 
 
 def test_dynamic_fit_builds_request_specific_prefill_segments():
