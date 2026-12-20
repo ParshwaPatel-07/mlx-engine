@@ -288,7 +288,7 @@ def test_fit_accepts_exactly_minimum_context():
     assert result.context_length == 4_096
 
 
-def test_fit_raises_a_small_result_to_minimum(caplog):
+def test_fit_keeps_small_nonzero_result_without_minimum_floor(caplog):
     profile = _profile()
     result = calculate_context_fit(
         profile,
@@ -296,8 +296,8 @@ def test_fit_raises_a_small_result_to_minimum(caplog):
         baseline_bytes=7 * GIB - 2_000 * _peak_bytes_per_token(profile),
     )
 
-    assert result.context_length == 4_096
-    assert "using the 4,096 token minimum" in caplog.text
+    assert result.context_length == 2_048
+    assert "4,096 token minimum" not in caplog.text
 
 
 def test_runtime_reserve_is_three_gib_on_all_working_sets():
@@ -436,7 +436,7 @@ def test_fit_matches_measured_model_profiles(profile, baseline_bytes, expected_c
 @pytest.mark.parametrize(
     ("working_set_gib", "expected_context"),
     [
-        pytest.param(16, 4_096, id="lower-memory"),
+        pytest.param(16, 2_816, id="lower-memory"),
         pytest.param(27, 134_656, id="tested-memory"),
         pytest.param(48, 262_144, id="higher-memory"),
         pytest.param(96, 262_144, id="percentage-reserve"),

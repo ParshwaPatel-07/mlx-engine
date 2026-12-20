@@ -39,8 +39,8 @@ logger = logging.getLogger(__name__)
 
 
 GIB = 1024**3
-# Product minimum; the fitted value is still capped by the model's native limit.
-MIN_FITTED_CONTEXT_TOKENS = 4_096
+# Threshold below which unvalidated best-effort model families leave context unchanged.
+_MIN_BEST_EFFORT_CONTEXT_TOKENS = 4_096
 # Round the largest 2.41 GiB unexplained experimental peak up to 3 GiB.
 MIN_RUNTIME_RESERVE_BYTES = 3 * GIB
 PREFILL_STEP_CANDIDATES = (2_048, 1_024, 512)
@@ -241,7 +241,7 @@ def _fit_batched_vlm_context(
             )
             return None
 
-        if not validated_family and max_context_length <= MIN_FITTED_CONTEXT_TOKENS:
+        if not validated_family and max_context_length <= _MIN_BEST_EFFORT_CONTEXT_TOKENS:
             logger.info(
                 "Model family %s reports a %s token maximum; leaving context unchanged",
                 family,
@@ -315,7 +315,10 @@ def _fit_batched_vlm_context(
                 working_set_bytes=working_set_bytes,
                 baseline_bytes=baseline_bytes,
             )
-        if not validated_family and result.context_length <= MIN_FITTED_CONTEXT_TOKENS:
+        if (
+            not validated_family
+            and result.context_length <= _MIN_BEST_EFFORT_CONTEXT_TOKENS
+        ):
             logger.info(
                 "Best-effort context fit for model family %s was only %s tokens; "
                 "leaving context unchanged",
@@ -454,14 +457,6 @@ def calculate_dynamic_context_fit(
             f"{baseline_bytes / GIB:.2f} GiB baseline); "
             "context auto-fit calculated 0 tokens"
         )
-    if context_length < MIN_FITTED_CONTEXT_TOKENS:
-        logger.warning(
-            "Model context auto-fit calculated %s tokens; using the %s token minimum",
-            f"{context_length:,}",
-            f"{MIN_FITTED_CONTEXT_TOKENS:,}",
-        )
-        context_length = MIN_FITTED_CONTEXT_TOKENS
-    context_length = min(profile.max_context_length, context_length)
 
     return ContextFitResult(
         context_length=context_length,
@@ -497,14 +492,6 @@ def calculate_context_fit(
             f"{baseline_bytes / GIB:.2f} GiB baseline); "
             "context auto-fit calculated 0 tokens"
         )
-    if context_length < MIN_FITTED_CONTEXT_TOKENS:
-        logger.warning(
-            "Model context auto-fit calculated %s tokens; using the %s token minimum",
-            f"{context_length:,}",
-            f"{MIN_FITTED_CONTEXT_TOKENS:,}",
-        )
-        context_length = MIN_FITTED_CONTEXT_TOKENS
-    context_length = min(profile.max_context_length, context_length)
     return ContextFitResult(
         context_length=context_length,
         runtime_reserve_bytes=runtime_reserve_bytes,

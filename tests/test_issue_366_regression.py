@@ -9,10 +9,14 @@ Problem B – Configured context must be respected; runtime and prompt-cache
             memory-safe limit must be a hard error.
 """
 
+from queue import Queue
+import re
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
 
+import mlx_engine.generate as generate_module
 import mlx_engine.model_kit.batched_vision.model_kit as model_kit_module
 from mlx_engine.model_kit.batched_vision.context_fit import (
     CacheFitProfile,
@@ -69,12 +73,10 @@ def _profile(
 class TestProblemA_ZeroTokenFit:
     """When memory constraints leave zero tokens available, loading must fail.
 
-    Before the fix: calculate_context_fit() / calculate_dynamic_context_fit()
-    silently replace 0 with MIN_FITTED_CONTEXT_TOKENS (4 096) and return a
-    successful ContextFitResult.
-
-    After the fix: a zero-token result must raise MemoryError (or a subclass)
-    so that the caller can propagate it as a load error.
+    Previously, calculate_context_fit() / calculate_dynamic_context_fit()
+    silently replaced 0 with a 4 096-token minimum and returned a successful
+    ContextFitResult.  A zero-token result must raise MemoryError so that the
+    caller can propagate it as a load error.
     """
 
     def test_calculate_context_fit_raises_on_zero_token_result(self):
@@ -496,3 +498,441 @@ def test_fit_batched_vlm_context_reraises_memory_error_from_probe(monkeypatch):
             prefill_step_size=2_048,
             dynamic_prefill=True,
         )
+
+
+# ---------------------------------------------------------------------------
+# Problem E – calculated fit (< 4 096) must not be inflated by a 4 096 floor
+#             and must act as the hard ceiling for load response, cache,
+#             and prefill planning
+# ---------------------------------------------------------------------------
+
+
+class TestProblemE_CalculatedFitHardCeiling:
+    """When memory calculation fits < 4 096 tokens (e.g. 1 024), no 4 096
+    floor may inflate it.  The calculated 1 024-token limit must act as the
+    hard ceiling across the load response, prompt-cache target, and prefill
+    planner.
+    """
+
+    @staticmethod
+    def _baseline_for_tokens(
+        profile: CacheFitProfile,
+        *,
+        tokens: int,
+        step_size: int,
+        working_set_bytes: int = 10 * GIB,
+    ) -> int:
+        safe_ceiling_bytes = working_set_bytes - context_fit.MIN_RUNTIME_RESERVE_BYTES
+        peak_per_token = (
+            profile.full_kv_bytes_per_token
+            + profile.prompt_input_bytes_per_token
+            + profile.attention_bytes_per_context_per_prefill_token * step_size
+        )
+        fixed_bytes = (
+            profile.fixed_ssm_bytes + profile.rotating_peak_bytes_for_step(step_size)
+        )
+        return safe_ceiling_bytes - fixed_bytes - tokens * peak_per_token
+
+    def _make_kit_running_real_context_fit(
+        self,
+        monkeypatch,
+        tmp_path,
+        *,
+        max_kv_size: int | None,
+        fitted_tokens: int,
+        prefill_step_size: int = 2_048,
+        max_context_length: int = 100_000,
+        working_set_bytes: int = 10 * GIB,
+        full_kv_bytes_per_token: int = MIB,
+    ) -> BatchedVisionModelKit:
+        """Build a kit that runs the real fit_batched_vlm_context_result formula
+        while mocking only hardware probing and model weights loading.
+        """
+        profile = _profile(
+            family="gemma4",
+            max_context_length=max_context_length,
+            full_kv_bytes_per_token=full_kv_bytes_per_token,
+            prefill_step_size=prefill_step_size,
+        )
+        smallest_step = min((prefill_step_size, *context_fit.PREFILL_STEP_CANDIDATES))
+        baseline_bytes = self._baseline_for_tokens(
+            profile,
+            tokens=fitted_tokens,
+            step_size=smallest_step,
+            working_set_bytes=working_set_bytes,
+        )
+
+        loaded_model = SimpleNamespace(
+            no_chunked_prefill=False,
+            language_model=SimpleNamespace(
+                model_type="gemma4",
+                config=SimpleNamespace(
+                    max_position_embeddings=profile.max_context_length,
+                    num_attention_heads=profile.query_attention_heads,
+                ),
+            ),
+        )
+
+        monkeypatch.setattr(
+            model_kit_module.mlx_vlm.utils,
+            "load_model",
+            lambda *_args, **_kwargs: loaded_model,
+        )
+        monkeypatch.setattr(
+            model_kit_module,
+            "patch_loaded_gemma4_model",
+            lambda _model: None,
+        )
+        monkeypatch.setattr(model_kit_module.mx, "synchronize", lambda: None)
+        monkeypatch.setattr(model_kit_module.mx, "clear_cache", lambda: None)
+
+        monkeypatch.setattr(
+            context_fit,
+            "_probe_cache_fit_profile",
+            lambda **_kwargs: profile,
+        )
+        monkeypatch.setattr(context_fit.mx, "synchronize", lambda: None)
+        monkeypatch.setattr(context_fit.mx, "clear_cache", lambda: None)
+        monkeypatch.setattr(context_fit.mx, "get_active_memory", lambda: baseline_bytes)
+        monkeypatch.setattr(context_fit.mx, "get_cache_memory", lambda: 0)
+        monkeypatch.setattr(
+            context_fit.mx,
+            "device_info",
+            lambda: {"max_recommended_working_set_size": working_set_bytes},
+        )
+
+        kit = object.__new__(BatchedVisionModelKit)
+        kit.model = None
+        kit._seed = 0
+        kit._shutdown = SimpleNamespace(is_set=lambda: True)
+        kit._model_path = tmp_path
+        kit.model_type = "gemma4"
+        kit._uses_gemma4_bidirectional_visual_attention = False
+        kit.prefill_step_size = prefill_step_size
+        kit._auto_fit_context = True
+        kit._configured_max_kv_size = max_kv_size
+        kit._effective_context_length = None
+        kit._context_fit_result = None
+        kit._requests = Queue()
+        kit._backend_exception = None
+        kit._startup_complete = Event()
+        kit._generation_thread = None
+        kit._generation_thread_state = None
+        kit._prompt_cache_store = VlmPromptCacheStore(
+            max_kv_size=max_kv_size, enable_disk_cache=False
+        )
+        kit._prompt_cache_coordinator = SimpleNamespace(
+            clear_hot_prompt_cache=lambda: None
+        )
+        kit._vision_feature_memoizer = SimpleNamespace(clear=lambda: None)
+        kit._new_detokenizer = lambda: SimpleNamespace()
+        return kit
+
+    def _run_insert(self, monkeypatch, kit: BatchedVisionModelKit, prompt_len: int):
+        monkeypatch.setattr(
+            model_kit_module,
+            "build_prompt_kwargs",
+            lambda *_args, **_kwargs: {"inputs_embeds": "embeddings"},
+        )
+        inserted = {}
+
+        class FakeBatchGenerator:
+            def insert(self, prompt, **kwargs):
+                inserted["prompt"] = prompt
+                inserted.update(kwargs)
+                return 1
+
+        response_queue = Queue()
+        request = SimpleNamespace(
+            rqueue=response_queue,
+            max_tokens=16,
+            top_logprobs=0,
+            sampler=object(),
+            logits_processors=[],
+            request_id="req",
+        )
+        prepared_insert = SimpleNamespace(
+            request=request,
+            prepared_prompt=SimpleNamespace(
+                prompt_input_ids=list(range(prompt_len)),
+                image_spans=[],
+            ),
+            restored=None,
+        )
+        active = {}
+        kit._insert_prepared_request(FakeBatchGenerator(), prepared_insert, active)
+        return response_queue, inserted, active
+
+    def test_calculate_context_fit_does_not_raise_sub_4096_to_4096(self):
+        """calculate_context_fit must return 1 024 directly, not bump to 4 096."""
+        profile = _profile(family="gemma4", max_context_length=100_000, prefill_step_size=512)
+        baseline = self._baseline_for_tokens(profile, tokens=1_024, step_size=512)
+
+        result = calculate_context_fit(
+            profile,
+            working_set_bytes=10 * GIB,
+            baseline_bytes=baseline,
+        )
+
+        assert result.context_length == 1_024
+        assert result.step_context_limits == ((512, 1_024),)
+
+    def test_calculate_dynamic_context_fit_does_not_raise_sub_4096_to_4096(self):
+        """calculate_dynamic_context_fit must return 1 024 directly, not bump to 4 096."""
+        profile = _profile(family="gemma4", max_context_length=100_000, prefill_step_size=2_048)
+        baseline = self._baseline_for_tokens(profile, tokens=1_024, step_size=512)
+
+        result = context_fit.calculate_dynamic_context_fit(
+            profile,
+            working_set_bytes=10 * GIB,
+            baseline_bytes=baseline,
+            maximum_prefill_step_size=2_048,
+        )
+
+        assert result.context_length == 1_024
+        assert result.step_context_limits[-1] == (512, 1_024)
+
+    def _assert_rejected_configured_exceeds_fit(
+        self,
+        monkeypatch,
+        tmp_path,
+        *,
+        configured: int,
+        fitted: int,
+        max_context_length: int = 100_000,
+        working_set_bytes: int = 10 * GIB,
+        full_kv_bytes_per_token: int = MIB,
+    ) -> None:
+        """Verify both _load_model() and start() reject configured > fitted."""
+        expected_pattern = (
+            f"Configured context length \\({configured:,}\\) exceeds the "
+            f"memory-safe fitted limit \\({fitted:,}\\)"
+        )
+        kit = self._make_kit_running_real_context_fit(
+            monkeypatch,
+            tmp_path,
+            max_kv_size=configured,
+            fitted_tokens=fitted,
+            max_context_length=max_context_length,
+            working_set_bytes=working_set_bytes,
+            full_kv_bytes_per_token=full_kv_bytes_per_token,
+        )
+
+        real_fit = context_fit.fit_batched_vlm_context_result
+        captured_fits: list[ContextFitResult | None] = []
+
+        def capture_real_fit(**kwargs):
+            fit_result = real_fit(**kwargs)
+            captured_fits.append(fit_result)
+            return fit_result
+
+        monkeypatch.setattr(
+            model_kit_module,
+            "fit_batched_vlm_context_result",
+            capture_real_fit,
+        )
+
+        rejected_error: ValueError | None = None
+        try:
+            kit._load_model()
+        except ValueError as exc:
+            rejected_error = exc
+
+        assert len(captured_fits) == 1
+        assert captured_fits[0] is not None
+        assert captured_fits[0].context_length == fitted
+        assert kit._context_fit_result is captured_fits[0]
+
+        assert rejected_error is not None
+        assert re.search(expected_pattern, str(rejected_error))
+        assert kit.effective_context_length is None
+
+        # Verify the rejection propagates through start() instead of appearing successful.
+        kit_start = self._make_kit_running_real_context_fit(
+            monkeypatch,
+            tmp_path,
+            max_kv_size=configured,
+            fitted_tokens=fitted,
+            max_context_length=max_context_length,
+            working_set_bytes=working_set_bytes,
+            full_kv_bytes_per_token=full_kv_bytes_per_token,
+        )
+        kit_start._shutdown = Event()
+        kit_start._cache_io_thread = SimpleNamespace(
+            start=lambda: None, close=lambda: None
+        )
+        monkeypatch.setattr(
+            model_kit_module,
+            "install_mlx_compile_cache_cleanup_for_thread",
+            lambda: None,
+        )
+        monkeypatch.setattr(model_kit_module, "set_seed", lambda _seed: None)
+        monkeypatch.setattr(model_kit_module.time, "sleep", lambda _secs: None)
+        monkeypatch.setattr(model_kit_module.sys, "exit", lambda _code=0: None)
+
+        captured_fits.clear()
+        start_error: Exception | None = None
+        try:
+            try:
+                kit_start.start()
+            except Exception as exc:
+                start_error = exc
+
+            assert len(captured_fits) == 1
+            assert captured_fits[0] is not None
+            assert captured_fits[0].context_length == fitted
+            assert kit_start._context_fit_result is captured_fits[0]
+
+            assert start_error is not None
+            assert re.search(expected_pattern, str(start_error))
+            assert isinstance(kit_start._backend_exception, Exception)
+            assert kit_start.effective_context_length is None
+            assert generate_module.get_runtime_load_info(kit_start) == {}
+        finally:
+            kit_start._shutdown.set()
+            if kit_start._generation_thread is not None:
+                kit_start._generation_thread.join(timeout=2)
+
+    def test_reviewer_1024_fit_rejects_2048_configured_context(
+        self, monkeypatch, tmp_path
+    ):
+        """Reviewer scenario: 1 024-token calculated fit must reject 2 048
+        configured context instead of accepting it via a 4 096 floor.
+        """
+        self._assert_rejected_configured_exceeds_fit(
+            monkeypatch,
+            tmp_path,
+            configured=2_048,
+            fitted=1_024,
+        )
+
+    def test_lmstudio_2191_200k_configured_exceeds_152576_fit(
+        self, monkeypatch, tmp_path
+    ):
+        """Regression test for LM Studio #2191: 200 000 configured context must
+        fail model loading when calculated memory fit is 152 576 tokens.
+        """
+        self._assert_rejected_configured_exceeds_fit(
+            monkeypatch,
+            tmp_path,
+            configured=200_000,
+            fitted=152_576,
+            max_context_length=262_144,
+            working_set_bytes=27 * GIB,
+            full_kv_bytes_per_token=16 * KIB,
+        )
+
+    def test_unconfigured_1024_fit_caps_load_response_cache_and_prefill_plan(
+        self, monkeypatch, tmp_path
+    ):
+        """When calculated fit is 1 024 and no context is configured, load
+        response, disk-cache target, and prefill planner must all cap at 1 024,
+        rejecting a 2 048-token prompt while allowing 1 024 tokens.
+        """
+        kit = self._make_kit_running_real_context_fit(
+            monkeypatch,
+            tmp_path,
+            max_kv_size=None,
+            fitted_tokens=1_024,
+        )
+
+        kit._load_model()
+
+        assert generate_module.get_runtime_load_info(kit) == {"context_length": 1_024}
+        assert kit._prompt_cache_store._max_kv_size == 1_024
+        assert kit._context_fit_result is not None
+        assert kit._context_fit_result.context_length == 1_024
+
+        # 2 048-token prompt exceeds the 1 024 calculated ceiling and must fail.
+        rqueue_bad, inserted_bad, active_bad = self._run_insert(
+            monkeypatch, kit, prompt_len=2_048
+        )
+        rejection = rqueue_bad.get_nowait()
+        assert isinstance(rejection, ValueError)
+        assert "1,024" in str(rejection)
+        assert inserted_bad == {}
+        assert active_bad == {}
+
+        # 1 024-token prompt is within the calculated ceiling and must succeed.
+        rqueue_ok, inserted_ok, active_ok = self._run_insert(
+            monkeypatch, kit, prompt_len=1_024
+        )
+        assert inserted_ok["prefill_plan"].prompt_context_length == 1_024
+        assert inserted_ok["prefill_plan"].segments[-1].end_context_length == 1_024
+        assert 1 in active_ok
+        assert not isinstance(rqueue_ok.get_nowait(), Exception)
+
+    def test_configured_512_within_1024_fit_enforces_512_across_all_targets(
+        self, monkeypatch, tmp_path
+    ):
+        """When calculated fit is 1 024 and user configures 512, configured
+        context must win across load response, cache target, and prefill plan.
+        """
+        kit = self._make_kit_running_real_context_fit(
+            monkeypatch,
+            tmp_path,
+            max_kv_size=512,
+            fitted_tokens=1_024,
+        )
+
+        kit._load_model()
+
+        assert generate_module.get_runtime_load_info(kit) == {"context_length": 512}
+        assert kit._prompt_cache_store._max_kv_size == 512
+        assert kit._context_fit_result is not None
+        assert kit._context_fit_result.context_length == 512
+
+        # 768-token prompt (< 1 024 fitted, > 512 configured) must be rejected.
+        rqueue_bad, inserted_bad, _ = self._run_insert(
+            monkeypatch, kit, prompt_len=768
+        )
+        assert isinstance(rqueue_bad.get_nowait(), ValueError)
+        assert inserted_bad == {}
+
+        # 512-token prompt must succeed.
+        rqueue_ok, inserted_ok, active_ok = self._run_insert(
+            monkeypatch, kit, prompt_len=512
+        )
+        assert inserted_ok["prefill_plan"].prompt_context_length == 512
+        assert 1 in active_ok
+        assert not isinstance(rqueue_ok.get_nowait(), Exception)
+
+    def test_configured_1024_equal_to_1024_fit_uses_1024_across_all_targets(
+        self, monkeypatch, tmp_path
+    ):
+        """Exact equality boundary: configured == fitted (1 024 == 1 024) must
+        succeed, align load response, cache target, and prefill planner at
+        1 024, accept a 1 024-token prompt, and reject a 1 025-token prompt.
+        """
+        kit = self._make_kit_running_real_context_fit(
+            monkeypatch,
+            tmp_path,
+            max_kv_size=1_024,
+            fitted_tokens=1_024,
+        )
+
+        kit._load_model()
+
+        assert generate_module.get_runtime_load_info(kit) == {"context_length": 1_024}
+        assert kit._prompt_cache_store._max_kv_size == 1_024
+        assert kit._context_fit_result is not None
+        assert kit._context_fit_result.context_length == 1_024
+
+        # 1 024-token prompt matches the exact boundary and must succeed.
+        rqueue_ok, inserted_ok, active_ok = self._run_insert(
+            monkeypatch, kit, prompt_len=1_024
+        )
+        assert inserted_ok["prefill_plan"].prompt_context_length == 1_024
+        assert inserted_ok["prefill_plan"].segments[-1].end_context_length == 1_024
+        assert 1 in active_ok
+        assert not isinstance(rqueue_ok.get_nowait(), Exception)
+
+        # 1 025-token prompt exceeds the 1 024 boundary by 1 and must fail.
+        rqueue_bad, inserted_bad, active_bad = self._run_insert(
+            monkeypatch, kit, prompt_len=1_025
+        )
+        rejection = rqueue_bad.get_nowait()
+        assert isinstance(rejection, ValueError)
+        assert "1,024" in str(rejection)
+        assert inserted_bad == {}
+        assert active_bad == {}
