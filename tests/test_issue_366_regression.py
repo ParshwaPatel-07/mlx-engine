@@ -9,15 +9,21 @@ Problem B – Configured context must be respected; runtime and prompt-cache
             memory-safe limit must be a hard error.
 """
 
+import json
 from queue import Queue
 import re
 from threading import Event
 from types import SimpleNamespace
 
+import mlx.core as mx
+from mlx_vlm.models.cache import KVCache
 import pytest
 
+import mlx_engine.cache_wrapper as cache_wrapper_module
 import mlx_engine.generate as generate_module
 import mlx_engine.model_kit.batched_vision.model_kit as model_kit_module
+import mlx_engine.model_kit.batched_vision.prompt_cache.disk_budget as disk_budget_module
+import mlx_engine.model_kit.model_kit as sequential_model_kit_module
 from mlx_engine.model_kit.batched_vision.context_fit import (
     CacheFitProfile,
     ContextFitResult,
@@ -528,8 +534,8 @@ class TestProblemE_CalculatedFitHardCeiling:
             + profile.prompt_input_bytes_per_token
             + profile.attention_bytes_per_context_per_prefill_token * step_size
         )
-        fixed_bytes = (
-            profile.fixed_ssm_bytes + profile.rotating_peak_bytes_for_step(step_size)
+        fixed_bytes = profile.fixed_ssm_bytes + profile.rotating_peak_bytes_for_step(
+            step_size
         )
         return safe_ceiling_bytes - fixed_bytes - tokens * peak_per_token
 
@@ -665,7 +671,9 @@ class TestProblemE_CalculatedFitHardCeiling:
 
     def test_calculate_context_fit_does_not_raise_sub_4096_to_4096(self):
         """calculate_context_fit must return 1 024 directly, not bump to 4 096."""
-        profile = _profile(family="gemma4", max_context_length=100_000, prefill_step_size=512)
+        profile = _profile(
+            family="gemma4", max_context_length=100_000, prefill_step_size=512
+        )
         baseline = self._baseline_for_tokens(profile, tokens=1_024, step_size=512)
 
         result = calculate_context_fit(
@@ -679,7 +687,9 @@ class TestProblemE_CalculatedFitHardCeiling:
 
     def test_calculate_dynamic_context_fit_does_not_raise_sub_4096_to_4096(self):
         """calculate_dynamic_context_fit must return 1 024 directly, not bump to 4 096."""
-        profile = _profile(family="gemma4", max_context_length=100_000, prefill_step_size=2_048)
+        profile = _profile(
+            family="gemma4", max_context_length=100_000, prefill_step_size=2_048
+        )
         baseline = self._baseline_for_tokens(profile, tokens=1_024, step_size=512)
 
         result = context_fit.calculate_dynamic_context_fit(
@@ -883,9 +893,7 @@ class TestProblemE_CalculatedFitHardCeiling:
         assert kit._context_fit_result.context_length == 512
 
         # 768-token prompt (< 1 024 fitted, > 512 configured) must be rejected.
-        rqueue_bad, inserted_bad, _ = self._run_insert(
-            monkeypatch, kit, prompt_len=768
-        )
+        rqueue_bad, inserted_bad, _ = self._run_insert(monkeypatch, kit, prompt_len=768)
         assert isinstance(rqueue_bad.get_nowait(), ValueError)
         assert inserted_bad == {}
 
@@ -936,3 +944,581 @@ class TestProblemE_CalculatedFitHardCeiling:
         assert "1,024" in str(rejection)
         assert inserted_bad == {}
         assert active_bad == {}
+
+
+# ---------------------------------------------------------------------------
+# Problem F – omitted max_kv_size on public load_model() must use auto-fit on
+#             batched vision kits while keeping the 4,096 default elsewhere
+# ---------------------------------------------------------------------------
+
+
+class TestProblemF_PublicLoadModelMaxKvSizeDefault:
+    """Tests through the public generate.load_model() entrypoint."""
+
+    @staticmethod
+    def _fake_tokenizer():
+        tokenizer = SimpleNamespace(
+            eos_token_ids={2},
+            eos_token_id=2,
+            vocab_size=128,
+            decode=lambda _tid: "</s>",
+            encode=lambda _text, add_special_tokens=False: [],
+            detokenizer=SimpleNamespace(reset=lambda: None),
+        )
+        tokenizer._tokenizer = SimpleNamespace(eos_token_id=2)
+        return tokenizer
+
+    @staticmethod
+    def _kv_cache_1_token_8_bytes() -> KVCache:
+        cache = KVCache()
+        keys = mx.ones((1, 1, 1, 1), dtype=mx.float32)
+        cache.state = (keys, keys)
+        return cache
+
+    def _setup_public_batched_loader(
+        self,
+        monkeypatch,
+        tmp_path,
+        *,
+        fitted_tokens: int = 1_024,
+        include_vision_config: bool = True,
+    ) -> dict[str, object]:
+        model_config: dict[str, object] = {
+            "model_type": "gemma4",
+            "max_position_embeddings": 100_000,
+            "num_attention_heads": 8,
+            "text_config": {
+                "max_position_embeddings": 100_000,
+                "num_attention_heads": 8,
+            },
+        }
+        if include_vision_config:
+            model_config["vision_config"] = {"hidden_size": 16}
+        (tmp_path / "config.json").write_text(json.dumps(model_config))
+
+        profile = _profile(
+            family="gemma4",
+            max_context_length=100_000,
+            prefill_step_size=2_048,
+        )
+        smallest_step = min((2_048, *context_fit.PREFILL_STEP_CANDIDATES))
+        baseline_bytes = TestProblemE_CalculatedFitHardCeiling._baseline_for_tokens(
+            profile,
+            tokens=fitted_tokens,
+            step_size=smallest_step,
+            working_set_bytes=10 * GIB,
+        )
+
+        fake_tokenizer = self._fake_tokenizer()
+        fake_processor = SimpleNamespace(
+            tokenizer=SimpleNamespace(
+                stopping_criteria=SimpleNamespace(reset=lambda _ids: None)
+            )
+        )
+        loaded_model = SimpleNamespace(
+            no_chunked_prefill=False,
+            language_model=SimpleNamespace(
+                model_type="gemma4",
+                config=SimpleNamespace(
+                    max_position_embeddings=profile.max_context_length,
+                    num_attention_heads=profile.query_attention_heads,
+                ),
+            ),
+        )
+        inserted: list[dict[str, object]] = []
+
+        class FakeBatchGenerator:
+            def __init__(self, *_args, **_kwargs):
+                pass
+
+            def insert(self, prompt, **kwargs):
+                inserted.append({"prompt": prompt, **kwargs})
+                return len(inserted)
+
+            def close(self):
+                pass
+
+        monkeypatch.setattr(
+            model_kit_module.mlx_vlm.utils,
+            "load_config",
+            lambda *_args, **_kwargs: model_config,
+        )
+        monkeypatch.setattr(
+            model_kit_module.mlx_lm.tokenizer_utils,
+            "load",
+            lambda *_args, **_kwargs: fake_tokenizer,
+        )
+        monkeypatch.setattr(
+            model_kit_module.mlx_vlm.utils,
+            "load_image_processor",
+            lambda *_args, **_kwargs: None,
+        )
+        monkeypatch.setattr(
+            model_kit_module.mlx_vlm.utils,
+            "load_processor",
+            lambda *_args, **_kwargs: fake_processor,
+        )
+        monkeypatch.setattr(
+            model_kit_module.mlx_vlm.utils,
+            "load_model",
+            lambda *_args, **_kwargs: loaded_model,
+        )
+        monkeypatch.setattr(
+            model_kit_module,
+            "patch_loaded_gemma4_model",
+            lambda _model: None,
+        )
+        monkeypatch.setattr(
+            model_kit_module,
+            "LocalVlmBatchGenerator",
+            FakeBatchGenerator,
+        )
+        monkeypatch.setattr(model_kit_module.mx, "synchronize", lambda: None)
+        monkeypatch.setattr(model_kit_module.mx, "clear_cache", lambda: None)
+        monkeypatch.setattr(model_kit_module.gc, "collect", lambda: None)
+        monkeypatch.setattr(model_kit_module.time, "sleep", lambda _secs: None)
+        monkeypatch.setattr(model_kit_module.sys, "exit", lambda _code=0: None)
+
+        monkeypatch.setattr(
+            context_fit,
+            "_probe_cache_fit_profile",
+            lambda **_kwargs: profile,
+        )
+        monkeypatch.setattr(context_fit.mx, "synchronize", lambda: None)
+        monkeypatch.setattr(context_fit.mx, "clear_cache", lambda: None)
+        monkeypatch.setattr(context_fit.mx, "get_active_memory", lambda: baseline_bytes)
+        monkeypatch.setattr(context_fit.mx, "get_cache_memory", lambda: 0)
+        monkeypatch.setattr(
+            context_fit.mx,
+            "device_info",
+            lambda: {"max_recommended_working_set_size": 10 * GIB},
+        )
+        monkeypatch.setattr(
+            disk_budget_module.shutil,
+            "disk_usage",
+            lambda _path: SimpleNamespace(free=200 * GIB),
+        )
+
+        if not include_vision_config:
+            mergeable_cache = SimpleNamespace(merge=lambda caches: caches)
+            monkeypatch.setattr(
+                generate_module,
+                "mlx_vlm_load_model",
+                lambda *_args, **_kwargs: SimpleNamespace(
+                    language_model=SimpleNamespace()
+                ),
+            )
+            monkeypatch.setattr(
+                generate_module,
+                "make_prompt_cache",
+                lambda _language_model: [mergeable_cache],
+            )
+
+        return {"inserted": inserted}
+
+    def _assert_batched_kit_context_and_admission(
+        self,
+        monkeypatch,
+        kit: BatchedVisionModelKit,
+        *,
+        expected_context: int,
+        valid_prompt_len: int,
+        invalid_prompt_len: int,
+    ) -> None:
+        # 1. Load response agrees on effective context.
+        assert generate_module.get_runtime_load_info(kit) == {
+            "context_length": expected_context
+        }
+
+        # 2. Prompt-cache target and scaled disk budget agree on effective context.
+        assert kit._prompt_cache_store._max_kv_size == expected_context
+        budget = kit._prompt_cache_store.budget_update_from_completed_cache(
+            [self._kv_cache_1_token_8_bytes()]
+        )
+        assert budget == 8 * expected_context
+
+        # 3. Prefill plan enforces effective context.
+        assert kit._context_fit_result is not None
+        assert kit._context_fit_result.context_length == expected_context
+
+        monkeypatch.setattr(
+            model_kit_module,
+            "build_prompt_kwargs",
+            lambda *_args, **_kwargs: {"inputs_embeds": "embeddings"},
+        )
+
+        class FakeInsertGenerator:
+            def __init__(self):
+                self.calls = []
+
+            def insert(self, prompt, **kwargs):
+                self.calls.append({"prompt": prompt, **kwargs})
+                return len(self.calls)
+
+        fake_generator = FakeInsertGenerator()
+
+        bad_queue = Queue()
+        bad_request = SimpleNamespace(
+            rqueue=bad_queue,
+            max_tokens=16,
+            top_logprobs=0,
+            sampler=object(),
+            logits_processors=[],
+            request_id="bad",
+        )
+        kit._insert_prepared_request(
+            fake_generator,
+            SimpleNamespace(
+                request=bad_request,
+                prepared_prompt=SimpleNamespace(
+                    prompt_input_ids=list(range(invalid_prompt_len)),
+                    image_spans=[],
+                ),
+                restored=None,
+            ),
+            {},
+        )
+        rejection = bad_queue.get_nowait()
+        assert isinstance(rejection, ValueError)
+        assert f"{expected_context:,}" in str(rejection)
+        assert fake_generator.calls == []
+
+        ok_queue = Queue()
+        ok_request = SimpleNamespace(
+            rqueue=ok_queue,
+            max_tokens=16,
+            top_logprobs=0,
+            sampler=object(),
+            logits_processors=[],
+            request_id="ok",
+        )
+        active = {}
+        kit._insert_prepared_request(
+            fake_generator,
+            SimpleNamespace(
+                request=ok_request,
+                prepared_prompt=SimpleNamespace(
+                    prompt_input_ids=list(range(valid_prompt_len)),
+                    image_spans=[],
+                ),
+                restored=None,
+            ),
+            active,
+        )
+        assert len(fake_generator.calls) == 1
+        assert fake_generator.calls[0]["prefill_plan"].prompt_context_length == (
+            valid_prompt_len
+        )
+        assert 1 in active
+        assert not isinstance(ok_queue.get_nowait(), Exception)
+
+    def test_public_load_model_omitted_max_kv_size_uses_calculated_fit_on_batched_vision(
+        self, monkeypatch, tmp_path
+    ):
+        """Calling load_model(path) without max_kv_size on batched vision must
+        use the 1,024-token calculated fit rather than failing with 4,096.
+        """
+        self._setup_public_batched_loader(monkeypatch, tmp_path, fitted_tokens=1_024)
+
+        kit = generate_module.load_model(tmp_path)
+        try:
+            assert isinstance(kit, BatchedVisionModelKit)
+            assert kit._configured_max_kv_size is None
+            self._assert_batched_kit_context_and_admission(
+                monkeypatch,
+                kit,
+                expected_context=1_024,
+                valid_prompt_len=1_024,
+                invalid_prompt_len=1_025,
+            )
+        finally:
+            kit.shutdown()
+
+    def test_public_load_model_omitted_max_kv_size_uses_calculated_fit_on_batchable_text(
+        self, monkeypatch, tmp_path
+    ):
+        """Calling load_model(path) without max_kv_size on batchable text
+        models routed to BatchedVisionModelKit must also use the 1,024 fit.
+        """
+        self._setup_public_batched_loader(
+            monkeypatch,
+            tmp_path,
+            fitted_tokens=1_024,
+            include_vision_config=False,
+        )
+
+        kit = generate_module.load_model(tmp_path)
+        try:
+            assert isinstance(kit, BatchedVisionModelKit)
+            assert kit._configured_max_kv_size is None
+            self._assert_batched_kit_context_and_admission(
+                monkeypatch,
+                kit,
+                expected_context=1_024,
+                valid_prompt_len=1_024,
+                invalid_prompt_len=1_025,
+            )
+        finally:
+            kit.shutdown()
+
+    def test_public_load_model_explicit_none_uses_calculated_fit(
+        self, monkeypatch, tmp_path
+    ):
+        """Calling load_model(path, max_kv_size=None) must use the 1,024 fit."""
+        self._setup_public_batched_loader(monkeypatch, tmp_path, fitted_tokens=1_024)
+
+        kit = generate_module.load_model(tmp_path, max_kv_size=None)
+        try:
+            assert isinstance(kit, BatchedVisionModelKit)
+            assert kit._configured_max_kv_size is None
+            self._assert_batched_kit_context_and_admission(
+                monkeypatch,
+                kit,
+                expected_context=1_024,
+                valid_prompt_len=1_024,
+                invalid_prompt_len=1_025,
+            )
+        finally:
+            kit.shutdown()
+
+    def test_public_load_model_explicit_4096_fails_against_1024_fit(
+        self, monkeypatch, tmp_path
+    ):
+        """Explicit max_kv_size=4096 must still be rejected when calculated fit
+        is 1,024 tokens.
+        """
+        self._setup_public_batched_loader(monkeypatch, tmp_path, fitted_tokens=1_024)
+
+        with pytest.raises(
+            Exception,
+            match=(
+                r"ValueError: Configured context length \(4,096\) exceeds the "
+                r"memory-safe fitted limit \(1,024\)"
+            ),
+        ):
+            generate_module.load_model(tmp_path, max_kv_size=4096)
+
+    def test_public_load_model_explicit_512_below_1024_fit_preserves_512(
+        self, monkeypatch, tmp_path
+    ):
+        """Explicit max_kv_size=512 below 1,024 fit must preserve 512 across
+        load response, cache budget, and prefill plan.
+        """
+        self._setup_public_batched_loader(monkeypatch, tmp_path, fitted_tokens=1_024)
+
+        kit = generate_module.load_model(tmp_path, max_kv_size=512)
+        try:
+            assert isinstance(kit, BatchedVisionModelKit)
+            assert kit._configured_max_kv_size == 512
+            self._assert_batched_kit_context_and_admission(
+                monkeypatch,
+                kit,
+                expected_context=512,
+                valid_prompt_len=512,
+                invalid_prompt_len=513,
+            )
+        finally:
+            kit.shutdown()
+
+    def test_public_load_model_explicit_1024_equal_to_1024_fit_succeeds(
+        self, monkeypatch, tmp_path
+    ):
+        """Explicit max_kv_size=1024 matching 1,024 fit must succeed at 1,024."""
+        self._setup_public_batched_loader(monkeypatch, tmp_path, fitted_tokens=1_024)
+
+        kit = generate_module.load_model(tmp_path, max_kv_size=1_024)
+        try:
+            assert isinstance(kit, BatchedVisionModelKit)
+            assert kit._configured_max_kv_size == 1_024
+            self._assert_batched_kit_context_and_admission(
+                monkeypatch,
+                kit,
+                expected_context=1_024,
+                valid_prompt_len=1_024,
+                invalid_prompt_len=1_025,
+            )
+        finally:
+            kit.shutdown()
+
+    def test_public_load_model_non_batched_kit_keeps_4096_default_when_omitted(
+        self, monkeypatch, tmp_path
+    ):
+        """When max_kv_size is omitted on a non-batched ModelKit path, it must
+        still receive and apply 4,096; explicit None must still pass None.
+        """
+        (tmp_path / "config.json").write_text(
+            json.dumps(
+                {
+                    "model_type": "qwen2",
+                    "max_position_embeddings": 32_768,
+                    "num_attention_heads": 8,
+                }
+            )
+        )
+        fake_tokenizer = self._fake_tokenizer()
+        cache_sizes_seen: list[int | None] = []
+
+        monkeypatch.setattr(
+            generate_module,
+            "mlx_vlm_load_model",
+            lambda *_args, **_kwargs: SimpleNamespace(language_model=SimpleNamespace()),
+        )
+        monkeypatch.setattr(
+            generate_module,
+            "make_prompt_cache",
+            lambda _language_model: [SimpleNamespace()],  # no .merge -> sequential
+        )
+        monkeypatch.setattr(
+            sequential_model_kit_module.mlx_lm.utils,
+            "load",
+            lambda _path: (SimpleNamespace(), fake_tokenizer),
+        )
+        monkeypatch.setattr(
+            sequential_model_kit_module,
+            "fix_mistral_pre_tokenizer",
+            lambda **_kwargs: None,
+        )
+
+        def fake_cache_wrapper_make_prompt_cache(_model, max_kv_size=None):
+            cache_sizes_seen.append(max_kv_size)
+            return []
+
+        monkeypatch.setattr(
+            cache_wrapper_module,
+            "make_prompt_cache",
+            fake_cache_wrapper_make_prompt_cache,
+        )
+
+        kit_omitted = generate_module.load_model(tmp_path)
+        try:
+            assert type(kit_omitted) is sequential_model_kit_module.ModelKit
+            assert kit_omitted.cache_wrapper is not None
+            assert kit_omitted.cache_wrapper._max_kv_size == 4096
+            assert cache_sizes_seen == [4096]
+        finally:
+            kit_omitted.shutdown()
+
+        kit_explicit_none = generate_module.load_model(tmp_path, max_kv_size=None)
+        try:
+            assert type(kit_explicit_none) is sequential_model_kit_module.ModelKit
+            assert kit_explicit_none.cache_wrapper is not None
+            assert kit_explicit_none.cache_wrapper._max_kv_size is None
+            assert cache_sizes_seen == [4096, None]
+        finally:
+            kit_explicit_none.shutdown()
+
+    def test_public_load_model_auto_fit_disabled_with_omitted_max_kv_size_preserves_opt_out(
+        self, monkeypatch, tmp_path
+    ):
+        """With auto_fit_context=False on batched vision, omitting max_kv_size
+        passes None instead of 4096: context fitting is skipped, runtime
+        prompts remain unrestricted (prefill_plan=None), and the prompt-cache
+        store retains its provisional disk budget instead of scaling to 4,096.
+        Explicit max_kv_size=4096 still applies the 4,096 disk budget target
+        while leaving runtime prompts unrestricted when auto-fit is disabled.
+        """
+        self._setup_public_batched_loader(monkeypatch, tmp_path, fitted_tokens=1_024)
+
+        def fail_probe(**_kwargs):
+            raise AssertionError("auto-fit should not probe when disabled")
+
+        monkeypatch.setattr(context_fit, "_probe_cache_fit_profile", fail_probe)
+        monkeypatch.setattr(
+            model_kit_module,
+            "build_prompt_kwargs",
+            lambda *_args, **_kwargs: {"inputs_embeds": "embeddings"},
+        )
+
+        class FakeInsertGenerator:
+            def __init__(self):
+                self.calls: list[dict[str, object]] = []
+
+            def insert(self, prompt, **kwargs):
+                self.calls.append({"prompt": prompt, **kwargs})
+                return len(self.calls)
+
+        def make_prepared_request(prompt_len: int) -> tuple[Queue, SimpleNamespace]:
+            queue: Queue = Queue()
+            request = SimpleNamespace(
+                rqueue=queue,
+                max_tokens=16,
+                top_logprobs=0,
+                sampler=object(),
+                logits_processors=[],
+                request_id=f"req-{prompt_len}",
+            )
+            prepared = SimpleNamespace(
+                request=request,
+                prepared_prompt=SimpleNamespace(
+                    prompt_input_ids=list(range(prompt_len)),
+                    image_spans=[],
+                ),
+                restored=None,
+            )
+            return queue, prepared
+
+        kit_omitted = generate_module.load_model(tmp_path, auto_fit_context=False)
+        try:
+            assert isinstance(kit_omitted, BatchedVisionModelKit)
+            assert kit_omitted._configured_max_kv_size is None
+            assert kit_omitted._context_fit_result is None
+            assert kit_omitted.effective_context_length is None
+            assert generate_module.get_runtime_load_info(kit_omitted) == {}
+            store_omitted = kit_omitted._prompt_cache_store
+            assert store_omitted._max_kv_size is None
+            provisional_budget_bytes = store_omitted._max_cache_store_bytes
+            assert provisional_budget_bytes == 30 * GIB
+            assert store_omitted.snapshot_stats().max_bytes == provisional_budget_bytes
+            assert store_omitted._empirical_budget_set is False
+            assert (
+                store_omitted.budget_update_from_completed_cache(
+                    [self._kv_cache_1_token_8_bytes()]
+                )
+                is None
+            )
+            assert store_omitted._max_cache_store_bytes == provisional_budget_bytes
+            assert store_omitted.snapshot_stats().max_bytes == provisional_budget_bytes
+            assert store_omitted._empirical_budget_set is False
+
+            gen_omitted = FakeInsertGenerator()
+            queue_omitted, prepared_omitted = make_prepared_request(5_000)
+            active_omitted: dict[int, object] = {}
+            kit_omitted._insert_prepared_request(
+                gen_omitted, prepared_omitted, active_omitted
+            )
+            assert len(gen_omitted.calls) == 1
+            assert gen_omitted.calls[0]["prefill_plan"] is None
+            assert 1 in active_omitted
+            assert not isinstance(queue_omitted.get_nowait(), Exception)
+        finally:
+            kit_omitted.shutdown()
+
+        kit_explicit_4096 = generate_module.load_model(
+            tmp_path, auto_fit_context=False, max_kv_size=4_096
+        )
+        try:
+            assert isinstance(kit_explicit_4096, BatchedVisionModelKit)
+            assert kit_explicit_4096._configured_max_kv_size == 4_096
+            assert kit_explicit_4096._context_fit_result is None
+            assert kit_explicit_4096.effective_context_length is None
+            assert generate_module.get_runtime_load_info(kit_explicit_4096) == {}
+            assert kit_explicit_4096._prompt_cache_store._max_kv_size == 4_096
+            assert (
+                kit_explicit_4096._prompt_cache_store.budget_update_from_completed_cache(
+                    [self._kv_cache_1_token_8_bytes()]
+                )
+                == (8 * 4_096)
+            )
+
+            gen_explicit = FakeInsertGenerator()
+            queue_explicit, prepared_explicit = make_prepared_request(5_000)
+            active_explicit: dict[int, object] = {}
+            kit_explicit_4096._insert_prepared_request(
+                gen_explicit, prepared_explicit, active_explicit
+            )
+            assert len(gen_explicit.calls) == 1
+            assert gen_explicit.calls[0]["prefill_plan"] is None
+            assert 1 in active_explicit
+            assert not isinstance(queue_explicit.get_nowait(), Exception)
+        finally:
+            kit_explicit_4096.shutdown()

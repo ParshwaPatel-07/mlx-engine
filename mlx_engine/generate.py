@@ -77,6 +77,17 @@ BatchedGenerationKit: TypeAlias = BatchedModelKit | BatchedVisionModelKit
 LoadedModelKit: TypeAlias = SequentialGenerationKit | BatchedGenerationKit
 
 
+class _UnsetType:
+    """Private sentinel type distinguishing omitted arguments from explicit None."""
+
+    def __repr__(self) -> str:
+        return "<UNSET>"
+
+
+_UNSET = _UnsetType()
+_DEFAULT_NON_BATCHED_MAX_KV_SIZE = 4096
+
+
 class _SequentialModelKitGenerator(Iterator[GenerationResult]):
     def __init__(self, model_kit: ModelKit, prompt_tokens: List[int], kwargs: dict):
         self._model_kit = model_kit
@@ -195,7 +206,7 @@ def load_model(
     model_path: str | Path,
     *,
     vocab_only: bool = False,
-    max_kv_size: int | None = 4096,
+    max_kv_size: int | None | _UnsetType = _UNSET,
     max_seq_nums: int | None = 4,
     seed: int | None = None,
     trust_remote_code: bool = False,
@@ -215,7 +226,9 @@ def load_model(
     Args:
         model_path (str | Path): Path to the model directory containing model files and config.json.
         vocab_only (bool): Only load vocabulary/tokenizer, not the full model.
-        max_kv_size (int): Maximum size of the key-value cache used during model inference.
+        max_kv_size (Optional[int]): Maximum size of the key-value cache used during model inference.
+            Uses context auto-fit when omitted on batched models; defaults to 4096 on
+            non-batched models.
         max_seq_nums (int): The maximum number of parallel generation requests that can be worked on
         seed (Optional[int]): Random seed for reproducible generation. If provided, sets the
             random seed for all subsequent generation operations with this model.
@@ -243,6 +256,10 @@ def load_model(
     model_path = Path(model_path)
     config_json = json.loads((model_path / "config.json").read_text())
     parallel_requested = max_seq_nums is not None and max_seq_nums > 1
+    batched_max_kv_size: int | None = None if max_kv_size is _UNSET else max_kv_size
+    non_batched_max_kv_size: int | None = (
+        _DEFAULT_NON_BATCHED_MAX_KV_SIZE if max_kv_size is _UNSET else max_kv_size
+    )
 
     def warn_if_parallel(reason: str) -> None:
         """Helper to warn about batching not being supported, only if parallel was requested."""
@@ -269,7 +286,7 @@ def load_model(
         model_kit = BatchedVisionModelKit(
             model_path,
             prefill_step_size=prefill_step_size,
-            max_kv_size=max_kv_size,
+            max_kv_size=batched_max_kv_size,
             max_seq_nums=max_seq_nums,
             trust_remote_code=trust_remote_code,
             seed=seed,
@@ -310,7 +327,7 @@ def load_model(
         if use_batched_kit:
             model_kit = BatchedVisionModelKit(
                 model_path,
-                max_kv_size=max_kv_size,
+                max_kv_size=batched_max_kv_size,
                 max_seq_nums=max_seq_nums,
                 prefill_step_size=prefill_step_size,
                 trust_remote_code=trust_remote_code,
@@ -323,7 +340,7 @@ def load_model(
                 model_path,
                 prefill_step_size=prefill_step_size,
                 vocab_only=vocab_only,
-                max_kv_size=max_kv_size,
+                max_kv_size=non_batched_max_kv_size,
                 kv_bits=kv_bits,
                 kv_group_size=kv_group_size,
                 quantized_kv_start=quantized_kv_start,

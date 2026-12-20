@@ -241,7 +241,10 @@ def _fit_batched_vlm_context(
             )
             return None
 
-        if not validated_family and max_context_length <= _MIN_BEST_EFFORT_CONTEXT_TOKENS:
+        if (
+            not validated_family
+            and max_context_length <= _MIN_BEST_EFFORT_CONTEXT_TOKENS
+        ):
             logger.info(
                 "Model family %s reports a %s token maximum; leaving context unchanged",
                 family,
